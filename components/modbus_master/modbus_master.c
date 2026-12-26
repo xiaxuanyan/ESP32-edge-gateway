@@ -56,3 +56,17 @@ static void write_crc16(uint8_t *p, size_t len)
     p[len]     = (uint8_t)(crc & 0xFF);
     p[len + 1] = (uint8_t)(crc >> 8);
 }
+
+//主机读从机数据
+static size_t mb_build_read_holding_req(uint8_t slave_id,               //从机地址
+                                        uint16_t start_addr,            //起始寄存器地址
+                                        uint16_t count,                 //读取寄存器数量
+                                        uint8_t tx[8])
+{
+    tx[0] = slave_id;
+    tx[1] = MB_FC_READ_HOLDING;
+    write_put16(&tx[2], start_addr);
+    write_put16(&tx[4], count);
+    write_crc16(tx, 6);
+    return 8;
+}
