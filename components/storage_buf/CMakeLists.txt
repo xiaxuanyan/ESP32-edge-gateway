@@ -1,8 +1,8 @@
 idf_component_register(
     SRCS
-        "storage.c"
+        "storage_buf.c"
     INCLUDE_DIRS
         "."
     REQUIRES
-        esp_event freertos app_config
+        esp_event freertos config
 )
