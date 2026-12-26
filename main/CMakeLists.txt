@@ -4,5 +4,5 @@ idf_component_register(
     REQUIRES
         esp_event freertos config
     PRIV_REQUIRES
-        net_wifi nvs_flash
+        net_wifi nvs_flash mqtt_service
 )

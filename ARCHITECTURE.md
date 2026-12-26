@@ -69,6 +69,34 @@ Wi‑Fi 组件以 STA 模式连接接入点。初始化流程创建 FreeRTOS 事
 
 ### MQTT 上报
 
+Wi‑Fi 拿到 IPv4 后，网关调用 `mqtt_service_start()` 启动 MQTT 客户端，再用 `mqtt_service_wait_connected(timeout_ms)` 等待 Broker 建立会话。会话就绪后，网关任务逐条发布采样，每条都要等到 Broker 确认后再处理下一条。
+
+[`mqtt_service.h`](components/mqtt_service/mqtt_service.h) 声明了四个公开接口，首版按下表约定实现。
+
+| 接口 | 用途 |
+| --- | --- |
+| `esp_err_t mqtt_service_start(void)` | 创建 FreeRTOS 事件组，初始化 MQTT 客户端，注册事件回调并启动连接。返回 `ESP_OK` 表示客户端已启动。 |
+| `bool mqtt_service_is_connected(void)` | 立即查询 MQTT 连接标志。客户端尚未启动或已断开时返回 `false`。 |
+| `bool mqtt_service_wait_connected(uint32_t timeout_ms)` | 最多等待指定毫秒数。会话就绪时返回 `true` 并保留连接标志，超时或客户端尚未启动时返回 `false`。 |
+| `esp_err_t mqtt_service_publish_sync(const char *topic, const char *payload, uint32_t timeout_ms)` | 以 QoS 1 向 `topic` 发布 `payload`，等待本条消息的确认。收到匹配的确认后返回 `ESP_OK`，等待超时返回 `ESP_ERR_TIMEOUT`，发送失败或断线时返回错误。 |
+
+MQTT 事件回调负责更新连接状态、通知等待中的任务。网关任务负责根据发布结果处理采样。 [ESP-MQTT 事件说明](https://docs.espressif.com/projects/esp-mqtt/en/latest/esp32/)
+
+| 事件 | 回调行为 |
+| --- | --- |
+| `MQTT_EVENT_CONNECTED` | 置位 `MQTT_CONNECTED_BIT`，唤醒等待会话就绪的任务。 |
+| `MQTT_EVENT_DISCONNECTED` | 清除 `MQTT_CONNECTED_BIT`，通知正在等待发布确认的任务连接已断开。 |
+| `MQTT_EVENT_PUBLISHED` | 收到 Broker 的发布确认，将事件中的 `msg_id` 交给等待发布结果的任务。 |
+| `MQTT_EVENT_ERROR` | 记录错误类型和原因，供连接或发布失败时排查。 |
+
+**收到发布应答后如何处理采样**
+
+1. 网关任务调用 `mqtt_service_publish_sync()`。组件记录 `esp_mqtt_client_publish()` 返回的消息 ID，等待这条消息的 QoS 1 应答（`PUBACK`）。
+2. 只有事件的 `msg_id` 与本次发布的消息 ID 匹配时，接口才返回 `ESP_OK`。网关任务随后释放内存中的直发记录，或推进 Flash 补传队列的消费位置，再发送下一条。
+3. 发送失败、断线或等待超时时，网关把直发记录写入 Flash。若本次是补传，则保留原记录和消费位置。后续重试沿用原 `sample_id`，忽略已结束请求的迟到应答。
+
+**上报主题与消息格式**
+
 首版主题建议使用 `gateways/{gateway_id}/telemetry` 上报采样，使用 `gateways/{gateway_id}/status` 上报连接状态、固件版本和队列积压等信息。遥测采用 **QoS 1**、`retain=false`。部署时使用 MQTT over TLS、验证 Broker 证书，并为设备分配单独的凭证和主题权限。
 
 以下是单条遥测示例，点位名称和数据格式后续可按云端接口调整。
@@ -88,7 +116,7 @@ Wi‑Fi 组件以 STA 模式连接接入点。初始化流程创建 FreeRTOS 事
 }
 ```
 
-发布成功以 Broker 的 `PUBACK` 为准。ESP-MQTT 通过 `MQTT_EVENT_PUBLISHED` 报告确认，网关任务以消息 ID 关联在途采样。QoS 1 允许重复投递，订阅端按 `gateway_id` 和 `sample_id` 去重。若后续需要在订阅端实际入库后才清除设备缓存，需要增加应用层回执。 [ESP-MQTT 事件与重传](https://docs.espressif.com/projects/esp-mqtt/en/stable/esp32/index.html)
+QoS 1 允许重复投递，订阅端按 `gateway_id` 和 `sample_id` 去重。`PUBACK` 表示 Broker 已确认收到消息。若后续要求订阅端实际入库后才清除设备缓存，需要增加应用层回执。
 
 ## 5. 断网缓存与补传
 
