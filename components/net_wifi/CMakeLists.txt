@@ -5,4 +5,6 @@ idf_component_register(
         "."
     REQUIRES
         esp_event freertos config
+    PRIV_REQUIRES
+        esp_wifi esp_netif
 )
