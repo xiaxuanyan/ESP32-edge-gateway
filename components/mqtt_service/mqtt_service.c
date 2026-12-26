@@ -128,3 +128,63 @@ bool mqtt_service_wait_connected(uint32_t timeout_ms)
                                            pdMS_TO_TICKS(timeout_ms));
     return (bits & MQTT_CONNECTED_BIT) != 0;
 }
+
+/* QoS 1 同步发布：真正等到服务器回传对应 msg_id 的 PUBACK 才返回 ESP_OK */
+esp_err_t mqtt_service_publish_sync(const char *topic, const char *payload, uint32_t timeout_ms)
+{
+    if (s_client == NULL || s_pub_mutex == NULL || topic == NULL || payload == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    xSemaphoreTake(s_pub_mutex, portMAX_DELAY);
+
+    if (!mqtt_service_is_connected()) {
+        xSemaphoreGive(s_pub_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 1. 发之前先清掉旧回执标志（防局域网回执太快导致漏接） */
+    s_last_acked_msg_id = -1;
+    xEventGroupClearBits(s_mqtt_event_group, MQTT_PUBACK_BIT | MQTT_DISCONN_BIT);
+
+    /* 2. 以 QoS 1 发送，拿到本条消息编号 msg_id（ESP32内部的标识符） */
+    int msg_id = esp_mqtt_client_publish(s_client, topic, payload, 0, 1, 0);
+    if (msg_id < 0) {
+        xSemaphoreGive(s_pub_mutex);
+        return ESP_FAIL;
+    }
+
+    /* 3. 等待服务器回传对应的 PUBACK（或中途断线/超时） */
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    esp_err_t result = ESP_ERR_TIMEOUT;
+
+    for (;;) {
+        if (s_last_acked_msg_id == msg_id) {
+            result = ESP_OK;
+            break;
+        }
+
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(deadline - now) <= 0) {
+            result = ESP_ERR_TIMEOUT;
+            break;
+        }
+
+        EventBits_t bits = xEventGroupWaitBits(s_mqtt_event_group,
+                                               MQTT_PUBACK_BIT | MQTT_DISCONN_BIT,
+                                               pdTRUE,
+                                               pdFALSE,
+                                               deadline - now);
+        if (bits & MQTT_DISCONN_BIT) {
+            result = ESP_FAIL;
+            break;
+        }
+        if ((bits & MQTT_PUBACK_BIT) == 0) {
+            result = ESP_ERR_TIMEOUT;
+            break;
+        }
+    }
+
+    xSemaphoreGive(s_pub_mutex);
+    return result;
+}
