@@ -31,7 +31,7 @@ flowchart LR
 | [`main/`](main/) | `app_main()` 初始化基础服务和各组件，启动网关任务。 |
 | [`app_Task/`](app_Task/) | 调度采集、发布与补传，维护在线状态，处理 MQTT 确认，决定何时写入 Flash。实现时作为 ESP-IDF 组件接入构建。 |
 | [`components/config/`](components/config/) | 提供网关标识、传感器点表、采样周期、网络和云端配置。可变配置可经 NVS 持久化。 |
-| [`components/modbus_master/`](components/modbus_master/) | 初始化 Modbus 主站，轮询设备，按点表解码寄存器，交付统一的采样记录。 |
+| [`components/modbus_master/`](components/modbus_master/) | 初始化 Modbus RTU 主站，发送读取请求，校验从站应答，将保持寄存器的原始值写入调用方数组。 |
 | [`components/net_wifi/`](components/net_wifi/) | 启动 Wi‑Fi STA，处理断线重连，通过 FreeRTOS 事件组提供 IPv4 就绪状态。 |
 | [`components/mqtt_service/`](components/mqtt_service/) | 管理 MQTT 会话，发布遥测和状态消息，将连接状态与发布确认交给网关任务。 |
 | [`components/storage_buf/`](components/storage_buf/) | 管理 `storage` 分区，提供追加记录、读取最早记录、确认消费和启动恢复。 |
@@ -41,7 +41,38 @@ flowchart LR
 
 ### Modbus 采集
 
-点表为每个测点定义从站地址、功能码、寄存器起始地址和数量、数据类型、字节序或字序、比例系数、单位和采样周期。首版从只读寄存器查询做起。选用 RTU 时，按传感器手册配置 UART、RS‑485 方向控制、波特率、校验位和停止位。
+ESP32-S3 作为 Modbus RTU 主站，通过 RS‑485 读取从站的保持寄存器。首版只提供初始化和同步读取两个接口。主站在启动时初始化一次，采集任务按采样周期调用读取接口。**函数返回值表示读取状态，寄存器原始值写入调用方提供的 `out_regs` 数组。**
+
+| 接口 | 用途 |
+| --- | --- |
+| `esp_err_t modbus_master_init(const modbus_master_config_t *cfg)` | 根据配置设置 UART 引脚、波特率和收发方向，安装串口驱动并创建总线互斥锁。初始化成功后返回 `ESP_OK`。 |
+| `esp_err_t modbus_master_read_holding_regs(uint8_t slave_id, uint16_t start_addr, uint16_t count, uint16_t *out_regs)` | 发送功能码 `0x03` 的请求，同步等待并校验应答。成功时按地址递增顺序写入 `count` 个寄存器值，返回 `ESP_OK`。 |
+
+**初始化配置 `modbus_master_config_t`**
+
+| 字段 | 示例值 | 用途 |
+| --- | --- | --- |
+| `uart_port_t uart_num` | `UART_NUM_1` | 选择连接 RS‑485 收发器的串口。 |
+| `int tx_pin` | `17` | UART 发送引脚。 |
+| `int rx_pin` | `18` | UART 接收引脚。 |
+| `int rts_pin` | `UART_PIN_NO_CHANGE` | 模块自动切换收发方向时填 `UART_PIN_NO_CHANGE`（`-1`）。由主站控制方向时填连接 DE/RE 的 GPIO。 |
+| `int baud_rate` | `9600` | 串口波特率，单位为 bit/s。 |
+| `uint32_t timeout_ms` | `500` | 每次发送请求后等待完整应答的最长时间，单位为毫秒。 |
+
+引脚按实际接线填写。主站与从站的波特率、数据位、校验位和停止位应一致。 [ESP32-S3 UART 与 RS‑485 方向控制](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/api-reference/peripherals/uart.html)
+
+**一次读取如何完成**
+
+1. **检查参数。** `slave_id` 取 1～247，`start_addr` 为从 0 开始的协议地址，`count` 取 1～125。末地址 `start_addr + count - 1` 不得超过 `0xFFFF`。调用方须为 `out_regs` 准备至少 `count` 个 `uint16_t` 元素。 [Modbus 功能码 0x03](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf#page=15)
+2. **发送请求。** 主站取得总线互斥锁，向指定从站发送 `0x03` 读请求，携带起始地址和寄存器数量。互斥锁覆盖整次请求和应答，同一时刻只处理一条请求。
+3. **等待应答。** 主站核对站号、功能码、数据长度和 CRC16。超过 `timeout_ms` 返回 `ESP_ERR_TIMEOUT`，收到异常应答或校验失败时返回错误。
+4. **写入数组。** 整帧校验通过后，主站将每两个数据字节按高字节在前的顺序合成一个 `uint16_t`。地址 `start_addr + i` 的值写入 `out_regs[i]`。读取结束时释放互斥锁，采集任务只在返回 `ESP_OK` 后使用数组中的数据。
+
+例如，调用 `modbus_master_read_holding_regs(1, 0x0000, 2, regs)` 读取 1 号从站的两个连续寄存器。若应答的数据区为 `01 00 02 58`，则 `regs[0]` 对应地址 `0x0000`，值为 256，`regs[1]` 对应地址 `0x0001`，值为 600。采集任务再按点表换算成实际测量值。
+
+**采集任务与点表**
+
+点表为每个测点定义从站地址、功能码、寄存器起始地址和数量、数据类型、字节序或字序、比例系数、单位和采样周期。
 
 采集任务按点表轮询，记录超时、协议异常和解码错误。对失败的读数标记质量或发出状态事件，供订阅端区分正常采样与通信故障。采样记录带上网关 ID、测点标识、采样时间和稳定的 `sample_id`。系统时钟未同步时，时间字段可为空，并保留启动后的运行时长。
 
