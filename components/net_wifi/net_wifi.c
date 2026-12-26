@@ -77,3 +77,26 @@ esp_err_t net_wifi_init_sta(void)
 
     return ESP_OK;
 }
+
+/*判断是否触发了WiFi是否连接成功标记*/
+bool net_wifi_is_connected(void)
+{
+    if (s_wifi_event_group == NULL) {
+        return false;
+    }
+    return (xEventGroupGetBits(s_wifi_event_group) & WIFI_CONNECTED_BIT) != 0;
+}
+
+/* 阻塞等待连上 Wi-Fi 并拿到 IP（或超过 timeout_ms 超时返回 false） */
+bool net_wifi_wait_connected(uint32_t timeout_ms)
+{
+    if (s_wifi_event_group == NULL) {
+        return false;
+    }
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                                           WIFI_CONNECTED_BIT,
+                                           pdFALSE,
+                                           pdFALSE,
+                                           pdMS_TO_TICKS(timeout_ms));
+    return (bits & WIFI_CONNECTED_BIT) != 0;
+}
