@@ -70,3 +70,127 @@ static size_t mb_build_read_holding_req(uint8_t slave_id,               //从机
     write_crc16(tx, 6);
     return 8;
 }
+
+//接收从机后进行解析数据
+static esp_err_t mb_parse_read_holding_resp(const uint8_t *rx, 
+                                            size_t rx_len,              //接收到的从机响应长度
+                                            uint8_t expected_slave,     //期望的从机站号
+                                            uint16_t count,             //期望读取的寄存器数量
+                                            uint16_t *out_regs)         //输出寄存器数组，长度至少为 count
+{
+    //异常帧最低有5字节
+    if (rx_len < 5) {
+    return ESP_ERR_INVALID_SIZE;
+    }
+    //CRC校验
+    uint16_t slave_crc16 = (uint16_t)rx[rx_len - 2] | ((uint16_t)rx[rx_len - 1] << 8);
+    uint16_t calc_crc16 = crc16(rx, rx_len - 2);
+    if (slave_crc16 != calc_crc16) 
+    {
+        ESP_LOGE(TAG, "CRC16 校验失败: slave 0x%04X, calc 0x%04X", slave_crc16, calc_crc16);
+        return ESP_ERR_INVALID_CRC;
+    }
+    //从机站号检查
+    if(rx[0] != expected_slave)
+    {
+        ESP_LOGE(TAG, "读取到从机 ID: expected %u, got %u", expected_slave, rx[0]);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    //异常帧
+    if(rx[1] == (MB_FC_READ_HOLDING | 0x80)) 
+    {
+        ESP_LOGE(TAG, "从机返回异常码: 0x%02X", rx[2]);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    //功能码检查
+    if(rx[1] != MB_FC_READ_HOLDING)
+    {
+        ESP_LOGE(TAG, "读取到功能码出错: 需要 0x%02X, 读取到 0x%02X", MB_FC_READ_HOLDING, rx[1]);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    //寄存器数量检查
+    size_t expected_bites = (size_t)count * 2;
+    if(rx[2] != expected_bites || rx_len != expected_bites + 5)
+    {
+        ESP_LOGE(TAG, "读取到寄存器数量出错: 需要 %zu 个字节, 读取到 %u 个字节", expected_bites, rx[2]);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    //寄存器值放入输出数组
+    for(uint16_t i = 0; i < count; i++)
+    {
+        out_regs[i] = read_put16(&rx[3 + i * 2]);
+    }
+
+    return ESP_OK;
+}
+
+
+esp_err_t modbus_master_init(const modbus_master_config_t *cfg)
+{
+    if(cfg == NULL || cfg->baud_rate <= 0){
+        ESP_LOGE(TAG, "modbus_master_init: cfg is NULL and 波特率有问题");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if(s_inited){
+        return ESP_OK;
+    }
+    //创建互斥锁
+    modbus_mutex = xSemaphoreCreateMutex();
+    if(modbus_mutex == NULL){
+
+        return ESP_ERR_NO_MEM;
+    }
+    //创建环形缓冲区
+    esp_err_t err = uart_driver_install(cfg->uart_num, 512, 0, 0, NULL, 0);
+    if(err != ESP_OK){
+        vSemaphoreDelete(modbus_mutex);
+        modbus_mutex = NULL;
+        return err;
+    }
+    //配置 UART 参数
+    uart_config_t uart_config = {
+        .baud_rate = cfg->baud_rate,        // 波特率（当前为9600）
+        .data_bits = UART_DATA_8_BITS,      // 8位数据位
+        .parity    = UART_PARITY_DISABLE,   // 禁用奇偶校验
+        .stop_bits = UART_STOP_BITS_1,      // 1位停止位
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, // 禁用硬件流控
+        .source_clk = UART_SCLK_DEFAULT,    // 使用默认时钟源
+    };
+    err = uart_param_config(cfg->uart_num, &uart_config);
+    if(err != ESP_OK){
+        goto fail;
+    }
+    // 配置 UART 引脚
+    err = uart_set_pin(cfg->uart_num,
+                   cfg->tx_pin,
+                   cfg->rx_pin,
+                   cfg->rts_pin,
+                   UART_PIN_NO_CHANGE);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    /* 6. 若接了手动 DE/RE 方向脚，开启硬件 RS-485 半双工自动切换方向；自动流控模块则跳过 */
+    if (cfg->rts_pin != UART_PIN_NO_CHANGE) {
+        err = uart_set_mode(cfg->uart_num, UART_MODE_RS485_HALF_DUPLEX);
+        if (err != ESP_OK) {
+            goto fail;
+        }
+    }
+
+    s_cfg = *cfg;  // 保存配置参数
+    if(s_cfg.timeout_ms == 0){
+        s_cfg.timeout_ms = 500; // 默认超时时间 500ms
+    }
+    s_inited = true;
+
+    ESP_LOGI(TAG, "Modbus 主机初始化成功: UART%d, TX=%d, RX=%d, RTS=%d, 波特率=%d, 超时=%lu ms",
+            (int)s_cfg.uart_num, s_cfg.tx_pin, s_cfg.rx_pin, s_cfg.rts_pin,
+             s_cfg.baud_rate, (unsigned long)s_cfg.timeout_ms);
+    return ESP_OK;
+
+    fail:
+        uart_driver_delete(cfg->uart_num);
+        vSemaphoreDelete(modbus_mutex);
+        modbus_mutex = NULL;
+        return err;
+}
