@@ -25,7 +25,7 @@ static void wifi_event_handler(void *arg,
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         ESP_ERROR_CHECK(esp_wifi_connect());                                    // 网卡就绪 → 去连 Wi-Fi（发起WiFi连接）
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        /* 【新增】取出断开原因码 + 清除在线标志位 */
+        /* 取出断开原因码 + 清除在线标志位 */
         const wifi_event_sta_disconnected_t *event =(const wifi_event_sta_disconnected_t *)event_data;
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         ESP_LOGW(TAG, "disconnected (reason=%u), retry...", (unsigned int)event->reason);
@@ -33,7 +33,7 @@ static void wifi_event_handler(void *arg,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "got ip: " IPSTR, IP2STR(&event->ip_info.ip));
-        /* 【新增】点亮“已联网”标志位，唤醒正在等待的任务 */
+        /* 点亮“已联网”标志位，唤醒正在等待的任务 */
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);    // 拿到 IP → 打印出来！
     }
 }
@@ -41,7 +41,7 @@ static void wifi_event_handler(void *arg,
 /* 第二部分：开机启动 Wi-Fi（纯最基础的 6 步） */
 esp_err_t net_wifi_init_sta(void)
 {
-        /* 【新增】防止重复初始化 + 真正创建事件标志组 */
+        /* 防止重复初始化 + 真正创建事件标志组 */
     if (s_wifi_event_group != NULL) {
         return ESP_OK;
     }

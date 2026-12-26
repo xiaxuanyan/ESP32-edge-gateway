@@ -32,7 +32,7 @@ flowchart LR
 | [`app_Task/`](app_Task/) | 调度采集、发布与补传，维护在线状态，处理 MQTT 确认，决定何时写入 Flash。实现时作为 ESP-IDF 组件接入构建。 |
 | [`components/config/`](components/config/) | 提供网关标识、传感器点表、采样周期、网络和云端配置。可变配置可经 NVS 持久化。 |
 | [`components/modbus_master/`](components/modbus_master/) | 初始化 Modbus 主站，轮询设备，按点表解码寄存器，交付统一的采样记录。 |
-| [`components/net_wifi/`](components/net_wifi/) | 管理 Wi‑Fi STA 连接、网络就绪事件和退避重连。 |
+| [`components/net_wifi/`](components/net_wifi/) | 启动 Wi‑Fi STA，处理断线重连，通过 FreeRTOS 事件组提供 IPv4 就绪状态。 |
 | [`components/mqtt_service/`](components/mqtt_service/) | 管理 MQTT 会话，发布遥测和状态消息，将连接状态与发布确认交给网关任务。 |
 | [`components/storage_buf/`](components/storage_buf/) | 管理 `storage` 分区，提供追加记录、读取最早记录、确认消费和启动恢复。 |
 | [`components/ota_service/`](components/ota_service/) | 检查固件版本，通过 HTTPS 下载并写入备用应用分区，协调重启与启动后验证。 |
@@ -44,6 +44,28 @@ flowchart LR
 点表为每个测点定义从站地址、功能码、寄存器起始地址和数量、数据类型、字节序或字序、比例系数、单位和采样周期。首版从只读寄存器查询做起。选用 RTU 时，按传感器手册配置 UART、RS‑485 方向控制、波特率、校验位和停止位。
 
 采集任务按点表轮询，记录超时、协议异常和解码错误。对失败的读数标记质量或发出状态事件，供订阅端区分正常采样与通信故障。采样记录带上网关 ID、测点标识、采样时间和稳定的 `sample_id`。系统时钟未同步时，时间字段可为空，并保留启动后的运行时长。
+
+### Wi‑Fi 接入
+
+Wi‑Fi 组件以 STA 模式连接接入点。初始化流程创建 FreeRTOS 事件组，初始化 `esp_netif` 和默认事件循环，创建 STA 网络接口并注册事件回调，然后配置并启动 Wi‑Fi。代码通过 `CONFIG_GATEWAY_WIFI_SSID` 和 `CONFIG_GATEWAY_WIFI_PASSWORD` 读取接入点配置。 [Wi‑Fi 实现](components/net_wifi/net_wifi.c)
+
+[`net_wifi.h`](components/net_wifi/net_wifi.h) 声明了三个公开接口。
+
+| 接口 | 用途 |
+| --- | --- |
+| `esp_err_t net_wifi_init_sta(void)` | 初始化并启动 Wi‑Fi STA，注册 Wi‑Fi 和 IP 事件回调。 |
+| `bool net_wifi_wait_connected(uint32_t timeout_ms)` | 最多等待指定毫秒数，拿到 IPv4 后返回 `true`。等待超时或事件组尚未创建时返回 `false`。等待结束会保留连接标志。 |
+| `bool net_wifi_is_connected(void)` | 立即查询当前 IPv4 就绪标志。事件组尚未创建时返回 `false`。 |
+
+内部回调 `wifi_event_handler()` 处理 Wi‑Fi 和 IP 事件，并维护事件组的 `WIFI_CONNECTED_BIT`（`BIT0`）。
+
+| 事件 | 回调行为 |
+| --- | --- |
+| `WIFI_EVENT_STA_START` | 调用 `esp_wifi_connect()`，开始连接接入点。 |
+| `IP_EVENT_STA_GOT_IP` | 记录获取到的 IPv4 地址，置位 `WIFI_CONNECTED_BIT`，唤醒等待网络就绪的任务。 |
+| `WIFI_EVENT_STA_DISCONNECTED` | 清除 `WIFI_CONNECTED_BIT`，记录断开原因并立即发起重连。 |
+
+当前 `app_main()` 先调用 `nvs_flash_init()`，再调用 `net_wifi_init_sta()` 启动 Wi‑Fi STA，随后用 `net_wifi_wait_connected(10000)` 等待 IPv4，最长等待 10 秒。接入 MQTT 后，网关任务可以用 `net_wifi_is_connected()` 查询 Wi‑Fi 状态，MQTT 组件负责判断会话是否就绪。 [应用入口](main/main.c)
 
 ### MQTT 上报
 
@@ -101,7 +123,7 @@ OTA 由单独任务执行，首版流程如下。
 | --- | --- | --- |
 | 1 | ESP32-S3 目标、分区配置、`app_main()` 与组件构建 | 工程可编译，设备启动后能读取基础配置和识别 `storage` 分区。 |
 | 2 | Modbus 点表与单传感器轮询 | 能读出已知寄存器值，解码结果与传感器显示一致，能观察到超时和异常。 |
-| 3 | Wi‑Fi、MQTT 与订阅端 | 订阅端收到真实采样，网关能区分 Wi‑Fi 就绪和 MQTT 会话就绪，并处理 Broker 确认。 |
+| 3 | 验证 Wi‑Fi 接入，联调 MQTT 与订阅端 | 验证获取 IPv4、掉线清除状态和自动重连。订阅端收到真实采样，网关独立判断 MQTT 会话就绪并处理 Broker 确认。 |
 | 4 | Flash 队列、掉电恢复与补传 | 验证 Wi‑Fi 断开、Broker 停止、离线重启、补传中再次断线、分区写满，恢复后能按序补传已提交记录。 |
 | 5 | HTTPS OTA 与回滚 | 完成一次升级，验证下载中断和新固件自检失败的处理，并检查重启前后的 Flash 积压数据。 |
 
