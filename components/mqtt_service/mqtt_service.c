@@ -106,3 +106,25 @@ esp_err_t mqtt_service_start(void)
 
     return ESP_OK;
 }
+
+/* 读取事件组中已在线标志位 */
+bool mqtt_service_is_connected(void)
+{
+    if (s_mqtt_event_group == NULL) {
+        return false;
+    }
+    return (xEventGroupGetBits(s_mqtt_event_group) & MQTT_CONNECTED_BIT) != 0;
+}
+/* 初始化后连接成功或者超时 */
+bool mqtt_service_wait_connected(uint32_t timeout_ms)
+{
+    if (s_mqtt_event_group == NULL) {
+        return false;
+    }
+    EventBits_t bits = xEventGroupWaitBits(s_mqtt_event_group,
+                                           MQTT_CONNECTED_BIT,
+                                           pdFALSE,
+                                           pdFALSE,
+                                           pdMS_TO_TICKS(timeout_ms));
+    return (bits & MQTT_CONNECTED_BIT) != 0;
+}
