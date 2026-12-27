@@ -4,5 +4,5 @@ idf_component_register(
     INCLUDE_DIRS
         "."
     REQUIRES
-        esp_event freertos config
+        esp_driver_uart freertos config
 )
