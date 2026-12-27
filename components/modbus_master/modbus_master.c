@@ -10,6 +10,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 
 static const char *TAG = "MODBUS_MASTER";
@@ -195,7 +196,37 @@ esp_err_t modbus_master_init(const modbus_master_config_t *cfg)
         return err;
 }
 
-// 数据发送要求后到接收从机数据流程
+/* IDF 一次读取多字节时可能逐段重新等待。整帧共用一个截止时间，
+ * 每次仅阻塞等待一个字节，避免分段到达时重复使用完整的超时。 */
+static esp_err_t mb_receive_holding(uint8_t slave_id, uint16_t count,
+                                    uint16_t *out_regs, TickType_t timeout)
+{
+    uint8_t rx[MB_RTU_ADU_MAX];
+    size_t expected = 5u + 2u * count;
+    const TickType_t start = xTaskGetTickCount();
+
+    for (size_t i = 0; i < expected; ++i) {
+        const TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= timeout) {
+            return ESP_ERR_TIMEOUT;
+        }
+        int n = uart_read_bytes(s_cfg.uart_num, &rx[i], 1, timeout - elapsed);
+        if (n < 0) {
+            return ESP_FAIL;
+        }
+        if (n == 0) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (i == 1 && rx[1] == (MB_FC_READ_HOLDING | 0x80)) {
+            expected = 5;  // 站号、异常功能码、异常码、CRC16
+        }
+        if (i == 2 && rx[1] == MB_FC_READ_HOLDING && rx[2] != count * 2u) {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    return mb_parse_read_holding_resp(rx, expected, slave_id, count, out_regs);
+}
+
 esp_err_t modbus_master_read_holding_regs(uint8_t slave_id,
                                           uint16_t start_addr,
                                           uint16_t count,
@@ -204,41 +235,38 @@ esp_err_t modbus_master_read_holding_regs(uint8_t slave_id,
     if(!s_inited){
         return ESP_ERR_INVALID_STATE;
     }
-    if(slave_id == 0 || slave_id > 247 || count == 0 || count > MB_MAX_READ_REGS || out_regs == NULL){
+    if (slave_id == 0 || slave_id > 247 || count == 0 || count > MB_MAX_READ_REGS ||
+        (uint32_t)start_addr + count > 0x10000u || out_regs == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     // 请求帧缓冲区
-    uint8_t tx[8];  
+    uint8_t tx[8];
     size_t tx_len = mb_build_read_holding_req(slave_id, start_addr, count, tx);
+    TickType_t timeout = pdMS_TO_TICKS(s_cfg.timeout_ms);
+    if (timeout == 0) {
+        timeout = 1;
+    }
     //拿总线互斥锁（防止别的任务同时占用 485 总线）
-    if(xSemaphoreTake(modbus_mutex, pdMS_TO_TICKS(s_cfg.timeout_ms + 200)) != pdTRUE){
+    if(xSemaphoreTake(modbus_mutex, timeout + pdMS_TO_TICKS(200)) != pdTRUE){
         return ESP_ERR_TIMEOUT;
     }
 
-    esp_err_t err = ESP_OK;
-
-    uart_flush_input(s_cfg.uart_num);  // 清空接收缓冲区
+    esp_err_t err = uart_flush_input(s_cfg.uart_num);
+    if (err != ESP_OK) {
+        goto unlock;
+    }
 
     int written = uart_write_bytes(s_cfg.uart_num, (const char *)tx, tx_len);           //发送了多少个字节
-    if(written != tx_len){
+    if (written < 0 || (size_t)written != tx_len) {
         ESP_LOGE(TAG, "写入 Modbus 请求帧失败: 需要写入 %zu 字节, 实际写入 %d 字节", tx_len, written);
         err = ESP_FAIL;
         goto unlock;
     }
-    uart_wait_tx_done(s_cfg.uart_num, pdMS_TO_TICKS(s_cfg.timeout_ms));  // 等待发送完成
-
-    uint8_t rx[MB_RTU_ADU_MAX];  // 接收缓冲区
-    size_t expected_rx_len = 5 + count * 2;  // 期望接收长度
-    int rx_len = uart_read_bytes(s_cfg.uart_num, rx, expected_rx_len, pdMS_TO_TICKS(s_cfg.timeout_ms));
-    if(rx_len <= 0){
-        ESP_LOGE(TAG, "读取 Modbus 响应超时: slave_id=%d ，addr=%d", slave_id, start_addr);
-        err = ESP_ERR_TIMEOUT;
-        goto unlock;
+    err = uart_wait_tx_done(s_cfg.uart_num, timeout);
+    if (err == ESP_OK) {
+        err = mb_receive_holding(slave_id, count, out_regs, timeout);
     }
-
-    err = mb_parse_read_holding_resp(rx, (size_t)rx_len, slave_id, count, out_regs);
-
-    unlock:
+unlock:
         xSemaphoreGive(modbus_mutex);  // 释放互斥锁
         return err;
 }
