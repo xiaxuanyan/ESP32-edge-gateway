@@ -48,3 +48,6 @@ venv/
 .clangd
 
 my_config.h
+
+/backups/
+*.bundle
