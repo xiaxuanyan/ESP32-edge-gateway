@@ -1,0 +1,27 @@
+#include "storage_buf.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_partition.h"     // Flash 分区读写擦除 4 个核心 API
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"   
+
+static const char *TAG = "STORAGE_BUF";
+
+/* 【自定义】环形存储区参数：先用前 64 个扇区 = 256 KB = 8192 条记录（够扛断网 4.5 小时，开机扫描 < 20ms） */
+#define STORAGE_SECTOR_SIZE    4096U                                        //一页总字节
+#define STORAGE_SECTOR_COUNT   64U                                          //页数
+#define STORAGE_SLOT_SIZE      32U                                          //1行（槽）字节数
+#define STORAGE_SLOTS_PER_SEC  (STORAGE_SECTOR_SIZE / STORAGE_SLOT_SIZE)   /* 128 槽/扇区（页） */
+#define STORAGE_TOTAL_SLOTS    (STORAGE_SECTOR_COUNT * STORAGE_SLOTS_PER_SEC) /* 8192 槽 */
+
+/* 【自定义】魔数 & NOR Flash 1->0 状态机 */
+#define STORAGE_SLOT_MAGIC     0x5A5AA5A5UL
+#define STORAGE_STATE_EMPTY    0xFFFFFFFFUL  /* 空白槽（全 1） */
+#define STORAGE_STATE_VALID    0xFFFF0000UL  /* 有效待补发（1->0 写入） */
+#define STORAGE_STATE_ACKED    0x00000000UL  /* 已收到 PUBACK 销账（再 1->0 覆写，不擦除！） */
