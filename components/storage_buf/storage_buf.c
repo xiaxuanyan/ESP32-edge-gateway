@@ -71,3 +71,125 @@ static bool slot_is_intact(const storage_slot_t *s)
     uint16_t calc = calc_crc16((const uint8_t *)s, offsetof(storage_slot_t, crc16));
     return (calc == s->crc16);
 }
+
+/* -------------------------------------------------------------------------
+ * 【自定义】初始化：定位 storage 分区 + 建互斥锁 + 开机扫描恢复读写指针
+ * ------------------------------------------------------------------------- */
+esp_err_t storage_buf_init(void)
+{
+    if (s_inited) {
+        return ESP_OK;
+    }
+
+    /*
+    * 在分区表里按名字 "storage" 和子类型 0x40 找到分区 
+    * 里面存着起始地址 s_part->address 和总大小 s_part->size
+    */
+    s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                      (esp_partition_subtype_t)0x40,
+                                      "storage");
+    //判断是否找到分区
+    if (s_part == NULL) {
+        ESP_LOGE(TAG, "未找到 storage 分区！");
+        return ESP_ERR_NOT_FOUND;
+    }
+    //判断分区大小是否够用
+    if (s_part->size < STORAGE_SECTOR_COUNT * STORAGE_SECTOR_SIZE) {
+        ESP_LOGE(TAG, "storage 分区空间不足！");
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    /* 【FreeRTOS自带】创建互斥锁 */
+    s_mutex = xSemaphoreCreateMutex();
+    if (s_mutex == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    /*【堆区实战】从堆里临时借 4KB 缓冲一次读 1 个扇区（绝不放栈上防溢出），扫完立刻 free */
+    storage_slot_t *sec_buf = (storage_slot_t *)malloc(STORAGE_SECTOR_SIZE);
+    //判断堆区申请是否成功
+    if (sec_buf == NULL) {
+        vSemaphoreDelete(s_mutex);
+        s_mutex = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    /*
+    *全盘有没有找到任何一条完整记录
+    *最大的seq（发送序号）
+    *最大的slot（写指针）
+    */
+    bool     has_any        = false;
+    uint32_t max_seq        = 0;                
+    size_t   max_slot       = 0;
+    /*
+    *全盘有没有找到任何一条补发记录
+    *最小的seq（发送序号）
+    *最小的slot（写指针）
+    *欠账总数
+    */
+    bool     has_valid      = false;
+    uint32_t min_valid_seq  = 0;
+    size_t   min_valid_slot = 0;
+    size_t   pending_cnt    = 0;
+
+    /* 4. 扫描 64 个扇区，还原上次断电前的现场 */
+    for (size_t sec = 0; sec < STORAGE_SECTOR_COUNT; sec++) {
+        esp_err_t err = esp_partition_read(s_part,
+                                           sec * STORAGE_SECTOR_SIZE,
+                                           sec_buf,
+                                           STORAGE_SECTOR_SIZE);
+        if (err != ESP_OK) {
+            free(sec_buf);
+            vSemaphoreDelete(s_mutex);
+            s_mutex = NULL;
+            return err;
+        }
+
+        for (size_t j = 0; j < STORAGE_SLOTS_PER_SEC; j++) {
+            const storage_slot_t *s = &sec_buf[j];
+            if (!slot_is_intact(s)) {
+                continue;  // 空白槽或断电残包，直接跳过
+            }
+            //全局第几行
+            size_t idx = sec * STORAGE_SLOTS_PER_SEC + j;
+
+            /* 找到数据，找全盘最大的 seq -> 确定下次写指针位置 */
+            if (!has_any || s->seq > max_seq) {
+                has_any  = true;
+                max_seq  = s->seq;
+                max_slot = idx;
+            }
+
+            /* 找待补发记录 (VALID) 中最小的 seq -> 确定下次最先补发哪一条 */
+            if (s->state == STORAGE_STATE_VALID) {
+                pending_cnt++;
+                if (!has_valid || s->seq < min_valid_seq) {
+                    has_valid      = true;
+                    min_valid_seq  = s->seq;
+                    min_valid_slot = idx;
+                }
+            }
+        }
+    }
+
+    free(sec_buf);  // 扫完立刻还给堆区！
+
+    /* 5. 根据扫描结果恢复 4 个运行指针 */
+    if (!has_any) {
+        s_write_slot  = 0;
+        s_read_slot   = 0;
+        s_next_seq    = 1;
+        s_pending_cnt = 0;
+    } else {
+        s_next_seq    = max_seq + 1;
+        s_write_slot  = (max_slot + 1) % STORAGE_TOTAL_SLOTS;
+        s_pending_cnt = pending_cnt;
+        s_read_slot   = has_valid ? min_valid_slot : s_write_slot;
+    }
+
+    s_inited = true;
+    ESP_LOGI(TAG, "storage init ok: addr=0x%06lX, pending=%zu, write_slot=%zu, read_slot=%zu, next_seq=%lu",
+             (unsigned long)s_part->address, s_pending_cnt, s_write_slot, s_read_slot,
+             (unsigned long)s_next_seq);
+    return ESP_OK;
+}
