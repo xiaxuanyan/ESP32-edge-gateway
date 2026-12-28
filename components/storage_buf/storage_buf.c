@@ -38,3 +38,36 @@ typedef struct {
     uint8_t  reserved[8];  /* [20..27] 预留扩展字节（未来加电压/电流不用改总长度！） */
     uint32_t state;        /* [28..31] 状态字（4字节对齐）：EMPTY -> VALID -> ACKED */
 } storage_slot_t;
+
+/* 【自定义】标准 CRC-16/MODBUS（跟你 modbus_master.c 里同一个算法） */
+static uint16_t calc_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (uint8_t j = 0; j < 8; j++) {
+            if (crc & 0x0001) {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    return crc;
+}
+
+/* 【自定义】检查一个槽是不是完整合法记录（魔数 + 状态字 + CRC16 三道关，防断电残包） */
+static bool slot_is_intact(const storage_slot_t *s)
+{
+    //魔数检验（帧头）
+    if (s->magic != STORAGE_SLOT_MAGIC) {
+        return false;
+    }
+    //状态字检验（帧尾）
+    if (s->state != STORAGE_STATE_VALID && s->state != STORAGE_STATE_ACKED) {
+        return false;
+    }
+    /* offsetof(storage_slot_t, crc16) = 18，自动算到 结构体子集crc16 之前所有字段的长度 */
+    uint16_t calc = calc_crc16((const uint8_t *)s, offsetof(storage_slot_t, crc16));
+    return (calc == s->crc16);
+}
