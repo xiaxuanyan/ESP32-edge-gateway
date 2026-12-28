@@ -25,3 +25,16 @@ static const char *TAG = "STORAGE_BUF";
 #define STORAGE_STATE_EMPTY    0xFFFFFFFFUL  /* 空白槽（全 1） */
 #define STORAGE_STATE_VALID    0xFFFF0000UL  /* 有效待补发（1->0 写入） */
 #define STORAGE_STATE_ACKED    0x00000000UL  /* 已收到 PUBACK 销账（再 1->0 覆写，不擦除！） */
+
+/* 【自定义】真正写入 Flash 的 32 字节槽位结构（总长严格等于 32 字节，无填充空洞） */
+typedef struct {
+    uint32_t magic;        /* [0..3]   魔数 0x5A5AA5A5 */
+    uint32_t seq;          /* [4..7]   单调递增序号 (1, 2, 3...) */
+    uint32_t timestamp_s;  /* [8..11]  采样时的开机秒数 */
+    uint16_t temperature;  /* [12..13] */
+    uint16_t humidity;     /* [14..15] */
+    uint16_t speed;        /* [16..17] */
+    uint16_t crc16;        /* [18..19] 只校验前 18 字节，不含末尾 state！ */
+    uint8_t  reserved[8];  /* [20..27] 预留扩展字节（未来加电压/电流不用改总长度！） */
+    uint32_t state;        /* [28..31] 状态字（4字节对齐）：EMPTY -> VALID -> ACKED */
+} storage_slot_t;
