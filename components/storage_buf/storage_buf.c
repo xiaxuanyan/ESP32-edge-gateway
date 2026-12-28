@@ -205,3 +205,52 @@ static bool slot_is_blank(const storage_slot_t *s)
     }
     return true;
 }
+
+/* 【自定义】辅助 2：确保 s_read_slot 指向下一条合法的 VALID 待补发记录 */
+static esp_err_t advance_read_slot_to_next_valid(void)
+{
+    if (s_pending_cnt == 0) {
+        s_read_slot = s_write_slot;
+        return ESP_OK;
+    }
+
+    storage_slot_t tmp;
+
+    /*  使用临时游标，避免读取失败时破坏原来的读指针 */
+    size_t idx = s_read_slot;
+
+    /*  最多遍历整个环形存储区一次 */
+    for (size_t step = 0; step < STORAGE_TOTAL_SLOTS; step++) {
+
+        /* 读取当前槽 */
+        esp_err_t err = esp_partition_read(
+            s_part,
+            idx * STORAGE_SLOT_SIZE,
+            &tmp,
+            sizeof(tmp)
+        );
+
+        /* Flash 读取失败，保留原来的读指针和积压数量 */
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Flash读取失败，slot=%zu", idx);
+            return err;
+        }
+
+        /* 找到完整且尚未补发的记录 */
+        if (slot_is_intact(&tmp) &&
+            tmp.state == STORAGE_STATE_VALID) {
+
+            s_read_slot = idx;
+            return ESP_OK;
+        }
+
+        /* 移动临时游标，环形回绕 */
+        idx = (idx + 1) % STORAGE_TOTAL_SLOTS;
+    }
+
+    /* 4. RAM显示存在积压，但遍历整个Flash都没有找到 */
+    ESP_LOGE(TAG, "Flash记录与积压数量不一致，pending=%zu",
+             s_pending_cnt);
+
+    return ESP_ERR_INVALID_STATE;
+}
