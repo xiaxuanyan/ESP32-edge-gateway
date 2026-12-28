@@ -193,3 +193,15 @@ esp_err_t storage_buf_init(void)
              (unsigned long)s_next_seq);
     return ESP_OK;
 }
+
+/* 【自定义】辅助 1：检查 32 字节槽是不是全 0xFF（避开上次写半截断电留下的脏槽） */
+static bool slot_is_blank(const storage_slot_t *s)
+{
+    const uint8_t *p = (const uint8_t *)s;
+    for (size_t i = 0; i < STORAGE_SLOT_SIZE; i++) {
+        if (p[i] != 0xFF) {
+            return false;
+        }
+    }
+    return true;
+}
