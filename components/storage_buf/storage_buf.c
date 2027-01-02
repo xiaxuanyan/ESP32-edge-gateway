@@ -292,3 +292,81 @@ static esp_err_t erase_sector_for_write(size_t sec)
     /* 【IDF自带】整扇区（4096 字节）擦除成全 0xFF */
     return esp_partition_erase_range(s_part, sec * STORAGE_SECTOR_SIZE, STORAGE_SECTOR_SIZE);
 }
+
+/* -------------------------------------------------------------------------
+ * 1. 断网落盘：追加写入 1 条待补发记录到 Flash
+ * ------------------------------------------------------------------------- */
+esp_err_t storage_buf_push(const storage_record_t *rec)
+{
+    if (!s_inited) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (rec == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);  // 【FreeRTOS自带】加锁
+
+    esp_err_t err = ESP_OK;
+    storage_slot_t tmp;
+
+    /* 找到一个干净空白槽（到扇区第 0 槽就整页擦白；在扇区中间则确认全 0xFF，脏槽自动跳过） */
+    for (size_t step = 0; step <= STORAGE_SLOTS_PER_SEC; step++) {
+        if ((s_write_slot % STORAGE_SLOTS_PER_SEC) == 0) {
+            err = erase_sector_for_write(s_write_slot / STORAGE_SLOTS_PER_SEC);
+            if (err != ESP_OK) {
+                goto unlock;
+            }
+            break;
+        }
+        //页中操作
+        err = esp_partition_read(s_part, s_write_slot * STORAGE_SLOT_SIZE, &tmp, sizeof(tmp));
+        if (err != ESP_OK) {
+            goto unlock;
+        }
+        if (slot_is_blank(&tmp)) {
+            break;  // 干净空槽，可以直接写！
+        }
+        /* 不是全 0xFF（上次写半截断电留下的残废槽），跳过一格 */
+        s_write_slot = (s_write_slot + 1) % STORAGE_TOTAL_SLOTS;
+    }
+
+    /* 拼装 32 字节记录槽 */
+    storage_slot_t slot;
+    memset(&slot, 0xFF, sizeof(slot));   // reserved[8] 保持 0xFF
+    slot.magic       = STORAGE_SLOT_MAGIC;
+    slot.seq         = s_next_seq;
+    slot.timestamp_s = rec->timestamp_s;
+    slot.temperature = rec->temperature;
+    slot.humidity    = rec->humidity;
+    slot.speed       = rec->speed;
+    slot.crc16       = calc_crc16((const uint8_t *)&slot, offsetof(storage_slot_t, crc16));
+    slot.state       = STORAGE_STATE_VALID;
+
+    size_t slot_offset = s_write_slot * STORAGE_SLOT_SIZE;      //行数换算成Flash内存偏移量（分区起始第几个字节）
+
+    /* 两阶段写入（防写一半断电）：先写前 28 字节数据，再写最后 4 字节 state 盖章生效（只要盖章了，那前面的一定就写好了） */
+    err = esp_partition_write(s_part, slot_offset, &slot, offsetof(storage_slot_t, state));
+    if (err != ESP_OK) {
+        goto unlock;
+    }
+    err = esp_partition_write(s_part,
+                              slot_offset + offsetof(storage_slot_t, state),
+                              &slot.state,
+                              sizeof(slot.state));
+    if (err != ESP_OK) {
+        goto unlock;
+    }
+
+    /* 写入成功后更新内存游标 */
+    if (s_pending_cnt == 0) {
+        s_read_slot = s_write_slot;
+    }
+    s_pending_cnt++;
+    s_next_seq++;
+    s_write_slot = (s_write_slot + 1) % STORAGE_TOTAL_SLOTS;
+
+unlock:
+    xSemaphoreGive(s_mutex);  // 【FreeRTOS自带】还锁
+    return err;
+}
