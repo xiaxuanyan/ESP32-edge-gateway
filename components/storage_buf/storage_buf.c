@@ -370,3 +370,47 @@ unlock:
     xSemaphoreGive(s_mutex);  // 【FreeRTOS自带】还锁
     return err;
 }
+
+/* -------------------------------------------------------------------------
+ * 2. 只读最早 1 条待补发记录（不改 Flash，收到 PUBACK 后再调 ack）
+ * ------------------------------------------------------------------------- */
+esp_err_t storage_buf_peek(storage_record_t *out_rec)
+{
+    if (!s_inited) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (out_rec == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (s_pending_cnt == 0) {
+        err = ESP_ERR_NOT_FOUND;
+        goto unlock;
+    }
+
+    storage_slot_t slot;
+    esp_err_t err = esp_partition_read(s_part, s_read_slot * STORAGE_SLOT_SIZE, &slot, sizeof(slot));
+    if (err == ESP_OK) {
+        if (!slot_is_intact(&slot) || slot.state != STORAGE_STATE_VALID) {
+            err = ESP_ERR_INVALID_STATE;
+        } else {
+            out_rec->seq         = slot.seq;
+            out_rec->timestamp_s = slot.timestamp_s;
+            out_rec->temperature = slot.temperature;
+            out_rec->humidity    = slot.humidity;
+            out_rec->speed       = slot.speed;
+        }
+    } else {
+        ESP_LOGE(TAG, "Flash读取失败，slot=%zu，err=%s",s_read_slot, esp_err_to_name(err));
+
+        goto unlock;
+    }
+
+    unlock:
+        xSemaphoreGive(s_mutex);
+        return err;
+}
