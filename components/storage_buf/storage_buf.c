@@ -13,20 +13,20 @@
 
 static const char *TAG = "STORAGE_BUF";
 
-/* 【自定义】环形存储区参数：先用前 64 个扇区 = 256 KB = 8192 条记录（够扛断网 4.5 小时，开机扫描 < 20ms） */
+/* 环形存储区参数：先用前 64 个扇区 = 256 KB = 8192 条记录（够扛断网 4.5 小时，开机扫描 < 20ms） */
 #define STORAGE_SECTOR_SIZE    4096U                                        //一页总字节
 #define STORAGE_SECTOR_COUNT   64U                                          //页数
 #define STORAGE_SLOT_SIZE      32U                                          //1行（槽）字节数
 #define STORAGE_SLOTS_PER_SEC  (STORAGE_SECTOR_SIZE / STORAGE_SLOT_SIZE)   /* 128 槽/扇区（页） */
 #define STORAGE_TOTAL_SLOTS    (STORAGE_SECTOR_COUNT * STORAGE_SLOTS_PER_SEC) /* 8192 槽 */
 
-/* 【自定义】魔数 & NOR Flash 1->0 状态机 */
+/* 魔数 & NOR Flash 1->0 状态机 */
 #define STORAGE_SLOT_MAGIC     0x5A5AA5A5UL
 #define STORAGE_STATE_EMPTY    0xFFFFFFFFUL  /* 空白槽（全 1） */
 #define STORAGE_STATE_VALID    0xFFFF0000UL  /* 有效待补发（1->0 写入） */
 #define STORAGE_STATE_ACKED    0x00000000UL  /* 已收到 PUBACK 销账（再 1->0 覆写，不擦除！） */
 
-/* 【自定义】真正写入 Flash 的 32 字节槽位结构（总长严格等于 32 字节，无填充空洞） */
+/* 真正写入 Flash 的 32 字节槽位结构（总长严格等于 32 字节，无填充空洞） */
 typedef struct {
     uint32_t magic;        /* [0..3]   魔数 0x5A5AA5A5 */
     uint32_t seq;          /* [4..7]   单调递增序号 (1, 2, 3...) */
@@ -39,7 +39,19 @@ typedef struct {
     uint32_t state;        /* [28..31] 状态字（4字节对齐）：EMPTY -> VALID -> ACKED */
 } storage_slot_t;
 
-/* 【自定义】标准 CRC-16/MODBUS（跟你 modbus_master.c 里同一个算法） */
+/* 编译期铁律：如果改坏了字段导致不是 32 字节，直接编译报错拦住 */
+_Static_assert(sizeof(storage_slot_t) == STORAGE_SLOT_SIZE, "storage_slot_t must be 32 bytes");
+
+/* 】模块内部静态状态（全放 RAM 静态区，开机扫描时从 Flash 重建） */
+static const esp_partition_t *s_part = NULL;            //flash 分区句柄指针
+static SemaphoreHandle_t s_mutex = NULL;
+static bool s_inited = false;                           //是否初始化完成
+
+static size_t   s_write_slot  = 0;  /* 下一次 push 要写入的槽下标 (0..8191) */
+static size_t   s_read_slot   = 0;  /* 最老一条待补发记录的槽下标 */
+static uint32_t s_next_seq    = 1;  /* 下一次 push 分配的递增序号 */
+static size_t   s_pending_cnt = 0;  /* 当前 Flash 里积压的待补发条数 */
+/* 标准 CRC-16/MODBUS（跟你 modbus_master.c 里同一个算法） */
 static uint16_t calc_crc16(const uint8_t *data, size_t len)
 {
     uint16_t crc = 0xFFFF;
@@ -56,7 +68,7 @@ static uint16_t calc_crc16(const uint8_t *data, size_t len)
     return crc;
 }
 
-/* 【自定义】检查一个槽是不是完整合法记录（魔数 + 状态字 + CRC16 三道关，防断电残包） */
+/* 检查一个槽是不是完整合法记录（魔数 + 状态字 + CRC16 三道关，防断电残包） */
 static bool slot_is_intact(const storage_slot_t *s)
 {
     //魔数检验（帧头）
@@ -73,7 +85,7 @@ static bool slot_is_intact(const storage_slot_t *s)
 }
 
 /* -------------------------------------------------------------------------
- * 【自定义】初始化：定位 storage 分区 + 建互斥锁 + 开机扫描恢复读写指针
+ * 初始化：定位 storage 分区 + 建互斥锁 + 开机扫描恢复读写指针
  * ------------------------------------------------------------------------- */
 esp_err_t storage_buf_init(void)
 {
@@ -194,7 +206,7 @@ esp_err_t storage_buf_init(void)
     return ESP_OK;
 }
 
-/* 【自定义】辅助 1：检查 32 字节槽是不是全 0xFF（避开上次写半截断电留下的脏槽） */
+/* 辅助 1：检查 32 字节槽是不是全 0xFF（避开上次写半截断电留下的脏槽） */
 static bool slot_is_blank(const storage_slot_t *s)
 {
     const uint8_t *p = (const uint8_t *)s;
@@ -206,7 +218,7 @@ static bool slot_is_blank(const storage_slot_t *s)
     return true;
 }
 
-/* 【自定义】辅助 2：确保 s_read_slot 指向下一条合法的 VALID 待补发记录 */
+/* 辅助 2：确保 s_read_slot 指向下一条合法的 VALID 待补发记录 */
 static esp_err_t advance_read_slot_to_next_valid(void)
 {
     if (s_pending_cnt == 0) {
@@ -253,4 +265,30 @@ static esp_err_t advance_read_slot_to_next_valid(void)
              s_pending_cnt);
 
     return ESP_ERR_INVALID_STATE;
+}
+
+/*辅助 3：跨进新扇区（sec扇区）第 0 槽前，先擦白该 4KB 扇区（若写满整圈则自动丢弃该扇区最老数据） */
+static esp_err_t erase_sector_for_write(size_t sec)
+{
+    /* 读的数据在擦除页则触发清除保护 */
+    if (s_pending_cnt > 0 && (s_read_slot / STORAGE_SLOTS_PER_SEC) == sec) {
+        size_t sec_end = (sec + 1) * STORAGE_SLOTS_PER_SEC;                     //下一页开头第0行
+        size_t dropped = 0;                                                     //统计该扇区里有多少条待补发记录要被丢弃
+        storage_slot_t tmp;
+        //验证待补发数据有效个数，记录删了多少个
+        for (size_t i = s_read_slot; i < sec_end; i++) {
+            if (esp_partition_read(s_part, i * STORAGE_SLOT_SIZE, &tmp, sizeof(tmp)) == ESP_OK
+                && slot_is_intact(&tmp) && tmp.state == STORAGE_STATE_VALID) {
+                dropped++;
+            }
+        }
+        //更新删掉的待补发数据个数，更新下一条待读槽位置，确保下一条待补发数据有效
+        s_pending_cnt = (s_pending_cnt > dropped) ? (s_pending_cnt - dropped) : 0;
+        s_read_slot = sec_end % STORAGE_TOTAL_SLOTS;
+        advance_read_slot_to_next_valid();
+        ESP_LOGW(TAG, "更新擦除的页数 %zu (删除待补发个数： %zu)", sec, dropped);
+    }
+
+    /* 【IDF自带】整扇区（4096 字节）擦除成全 0xFF */
+    return esp_partition_erase_range(s_part, sec * STORAGE_SECTOR_SIZE, STORAGE_SECTOR_SIZE);
 }
